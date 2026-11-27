@@ -11,6 +11,33 @@ outputs/
 .codex_*.log
 *.cache
 
+# Local runs, downloaded research data, and temporary FDMS copies.
+/.codex_*.pid
+/.hf_cache/
+/.pytest*/
+/pytest_*/
+/fdms_offline_contract_dry_*/
+/artifacts/
+/dataset_review/
+/logs/
+/tmp/
+/tmp_*
+/yeongildae_2m_30m_10s_auto_yolo11_color_sensitive/
+/.venv-*/
+/.env
+/.env.*
+!/.env.example
+
+# Keep new model/download binaries out of code commits. Previously tracked
+# demonstration checkpoints remain tracked; distribute new weights separately.
+/*.pt
+/*.zip
+/*.bin
+/mobileclip_blt.ts
+/models/flood_seg/*.pt
+/models/flood_seg/*_postprocess.json
+/models/flood_seg/flood_component_verifier_rtrees.*
+
 # Downloaded base checkpoint; the fine-tuned demo checkpoint lives in models/flood_seg/.
 yolo11n-seg.pt
 yolo26n-seg.pt
