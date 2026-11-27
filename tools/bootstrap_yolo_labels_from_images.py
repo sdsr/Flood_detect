@@ -33,9 +33,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--conf", type=float, default=0.35)
     parser.add_argument("--min-area", type=int, default=1500)
     parser.add_argument("--morph-kernel", type=int, default=7)
+    parser.add_argument(
+        "--mask-open-kernel",
+        type=int,
+        default=-1,
+        help="Override mask opening kernel. -1 keeps legacy --morph-kernel behavior; 0 disables opening.",
+    )
+    parser.add_argument(
+        "--mask-close-kernel",
+        type=int,
+        default=-1,
+        help="Override mask closing kernel. -1 keeps legacy --morph-kernel behavior; 0 disables closing.",
+    )
+    parser.add_argument("--mask-erode-kernel", type=int, default=0)
+    parser.add_argument("--mask-dilate-kernel", type=int, default=0)
     parser.add_argument("--edge-smooth-ratio", type=float, default=0.0015)
     parser.add_argument("--edge-curve-iterations", type=int, default=0)
     parser.add_argument("--class-id", type=int, default=1, help="YOLO class id to write for bootstrapped masks.")
+    parser.add_argument("--max-images", type=int, default=0, help="Stop after N images; 0 processes all images.")
+    parser.add_argument("--preview-dir", default="previews", help="Preview overlay folder name under output-dir.")
+    parser.add_argument("--no-previews", action="store_true", help="Do not write preview overlay images.")
     parser.add_argument(
         "--mode",
         choices=("combined-as-muddy", "layers"),
@@ -62,6 +79,7 @@ def main() -> int:
     output_dir = Path(args.output_dir)
     image_out = output_dir / "images"
     label_out = output_dir / "labels"
+    preview_out = output_dir / args.preview_dir
 
     if not source_dir.exists():
         raise SystemExit(f"source image dir not found: {source_dir}")
@@ -77,6 +95,8 @@ def main() -> int:
 
     image_out.mkdir(parents=True, exist_ok=True)
     label_out.mkdir(parents=True, exist_ok=True)
+    if not args.no_previews:
+        preview_out.mkdir(parents=True, exist_ok=True)
     write_data_yaml(output_dir)
 
     segmenter = WaterEdgeSegmenter(
@@ -87,6 +107,10 @@ def main() -> int:
             yolo_conf=args.conf,
             min_area=args.min_area,
             morph_kernel=args.morph_kernel,
+            mask_open_kernel=args.mask_open_kernel,
+            mask_close_kernel=args.mask_close_kernel,
+            mask_erode_kernel=max(0, args.mask_erode_kernel),
+            mask_dilate_kernel=max(0, args.mask_dilate_kernel),
             edge_smooth_ratio=args.edge_smooth_ratio,
             edge_curve_iterations=args.edge_curve_iterations,
         ),
@@ -127,8 +151,14 @@ def main() -> int:
             polygons += len(lines)
         else:
             empty += 1
+        if not args.no_previews:
+            mask = masks.combined if args.mode != "layers" else cv2.bitwise_or(masks.regular, masks.muddy)
+            preview = draw_preview(frame, mask, args.min_area, args.edge_smooth_ratio, args.edge_curve_iterations)
+            cv2.imwrite(str(preview_out / f"{src_path.stem}_labels.jpg"), preview)
         if index == 1 or index % 25 == 0 or index == len(images):
             print(f"{index}/{len(images)} images processed")
+        if args.max_images > 0 and index >= args.max_images:
+            break
 
     print(f"dataset: {output_dir.resolve()}")
     print(f"images: {len(images)}")
@@ -187,6 +217,24 @@ def mask_to_yolo_lines(
         if len(coords) >= 6:
             lines.append(f"{class_id} " + " ".join(coords))
     return lines
+
+
+def draw_preview(
+    frame,
+    mask,
+    min_area: int,
+    smooth_ratio: float,
+    curve_iterations: int,
+):
+    out = frame.copy()
+    if cv2.countNonZero(mask) > 0:
+        overlay = out.copy()
+        overlay[mask > 0] = (0, 170, 255)
+        out = cv2.addWeighted(overlay, 0.35, out, 0.65, 0)
+        contours = contours_from_mask(mask, min_area, smooth_ratio, curve_iterations)
+        if contours:
+            cv2.polylines(out, contours, True, (0, 170, 255), 3, cv2.LINE_AA)
+    return out
 
 
 if __name__ == "__main__":

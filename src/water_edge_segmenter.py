@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import os
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional
@@ -23,6 +24,7 @@ class EdgeConfig:
     water_color: ColorBGR = (255, 255, 0)
     muddy_color: ColorBGR = (0, 170, 255)
     line_thickness: int = 3
+    draw_edges: bool = True
     mask_alpha: float = 0.16
     edge_mode: str = "layers"
     edge_color: Optional[ColorBGR] = None
@@ -31,11 +33,30 @@ class EdgeConfig:
     edge_bridge_pixels: int = 0
     edge_keep_largest: int = 0
     edge_fill_holes: bool = False
+    temporal_mode: str = "ema"
+    temporal_alpha: float = 1.0
+    temporal_threshold: float = 0.5
+    temporal_window: int = 5
+    temporal_votes: int = 3
+    temporal_hold_frames: int = 4
+    calm_rise_alpha: float = 0.12
+    calm_fall_alpha: float = 0.04
+    calm_on_threshold: float = 0.58
+    calm_off_threshold: float = 0.18
+    calm_close_kernel: int = 21
+    calm_soft_floor: float = 0.45
     process_scale: float = 1.0
     suppress_roi_border_edges: bool = True
     min_area: int = 800
     max_component_aspect: float = 0.0
     morph_kernel: int = 9
+    mask_open_kernel: int = -1
+    mask_close_kernel: int = -1
+    mask_erode_kernel: int = 0
+    mask_dilate_kernel: int = 0
+    mask_fill_holes: bool = False
+    mask_edge_snap_pixels: int = 0
+    mask_edge_snap_left_pixels: int = -1
     border_margin: int = 6
     sat_max: int = 95
     value_percentile: float = 58.0
@@ -84,6 +105,25 @@ class WaterEdgeSegmenter:
         self.model_names: dict[int, str] = {}
         self._surface_mask_shape: Optional[tuple[int, int]] = None
         self._surface_mask: Optional[np.ndarray] = None
+        self._temporal_regular: Optional[np.ndarray] = None
+        self._temporal_muddy: Optional[np.ndarray] = None
+        self._temporal_history_regular: deque[np.ndarray] = deque(
+            maxlen=max(1, int(config.temporal_window))
+        )
+        self._temporal_history_muddy: deque[np.ndarray] = deque(
+            maxlen=max(1, int(config.temporal_window))
+        )
+        self._temporal_active_regular: Optional[np.ndarray] = None
+        self._temporal_active_muddy: Optional[np.ndarray] = None
+        self._temporal_misses_regular: Optional[np.ndarray] = None
+        self._temporal_misses_muddy: Optional[np.ndarray] = None
+        self._calm_score_regular: Optional[np.ndarray] = None
+        self._calm_score_muddy: Optional[np.ndarray] = None
+        self._calm_active_regular: Optional[np.ndarray] = None
+        self._calm_active_muddy: Optional[np.ndarray] = None
+        self.temporal_mode = config.temporal_mode.lower().strip()
+        if self.temporal_mode not in {"none", "ema", "stable", "calm"}:
+            raise ValueError("--temporal-mode must be 'none', 'ema', 'stable', or 'calm'")
         backend = config.backend.lower().strip()
         if backend in {"yolo11", "yolo26"}:
             backend = "yolo"
@@ -161,11 +201,34 @@ class WaterEdgeSegmenter:
 
         min_area = max(1, int(round(self.config.min_area * process_ratio * process_ratio)))
         kernel_size = max(1, int(round(self.config.morph_kernel * process_ratio)))
+        mask_open_kernel = scale_optional_kernel(self.config.mask_open_kernel, process_ratio)
+        mask_close_kernel = scale_optional_kernel(self.config.mask_close_kernel, process_ratio)
+        mask_erode_kernel = scale_kernel(self.config.mask_erode_kernel, process_ratio)
+        mask_dilate_kernel = scale_kernel(self.config.mask_dilate_kernel, process_ratio)
+        mask_edge_snap_pixels = max(
+            0,
+            int(round(self.config.mask_edge_snap_pixels * process_ratio)),
+        )
+        mask_edge_snap_left_pixels = (
+            None
+            if self.config.mask_edge_snap_left_pixels < 0
+            else max(
+                0,
+                int(round(self.config.mask_edge_snap_left_pixels * process_ratio)),
+            )
+        )
         border_margin = max(0, int(round(self.config.border_margin * process_ratio)))
         regular_roi = postprocess_mask(
             regular_roi,
             min_area=min_area,
             kernel_size=kernel_size,
+            open_kernel_size=mask_open_kernel,
+            close_kernel_size=mask_close_kernel,
+            erode_kernel_size=mask_erode_kernel,
+            dilate_kernel_size=mask_dilate_kernel,
+            fill_holes=self.config.mask_fill_holes,
+            edge_snap_pixels=mask_edge_snap_pixels,
+            edge_snap_left_pixels=mask_edge_snap_left_pixels,
             border_margin=border_margin,
             max_component_aspect=self.config.max_component_aspect,
         )
@@ -173,6 +236,13 @@ class WaterEdgeSegmenter:
             muddy_roi,
             min_area=min_area,
             kernel_size=kernel_size,
+            open_kernel_size=mask_open_kernel,
+            close_kernel_size=mask_close_kernel,
+            erode_kernel_size=mask_erode_kernel,
+            dilate_kernel_size=mask_dilate_kernel,
+            fill_holes=self.config.mask_fill_holes,
+            edge_snap_pixels=mask_edge_snap_pixels,
+            edge_snap_left_pixels=mask_edge_snap_left_pixels,
             border_margin=border_margin,
             max_component_aspect=self.config.max_component_aspect,
         )
@@ -196,7 +266,149 @@ class WaterEdgeSegmenter:
         muddy = np.zeros(frame.shape[:2], dtype=np.uint8)
         regular[y0:y1, x0:x1] = regular_roi
         muddy[y0:y1, x0:x1] = muddy_roi
+        regular, muddy = self._apply_temporal_smoothing(regular, muddy)
         return SegmentationMasks(regular=regular, muddy=muddy)
+
+    def reset_temporal(self) -> None:
+        self._temporal_regular = None
+        self._temporal_muddy = None
+        self._temporal_history_regular.clear()
+        self._temporal_history_muddy.clear()
+        self._temporal_active_regular = None
+        self._temporal_active_muddy = None
+        self._temporal_misses_regular = None
+        self._temporal_misses_muddy = None
+        self._calm_score_regular = None
+        self._calm_score_muddy = None
+        self._calm_active_regular = None
+        self._calm_active_muddy = None
+
+    def _apply_temporal_smoothing(
+        self,
+        regular: np.ndarray,
+        muddy: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if self.temporal_mode == "none":
+            return regular, muddy
+        if self.temporal_mode == "stable":
+            regular = self._stabilize_one_mask(regular, "regular")
+            muddy = self._stabilize_one_mask(muddy, "muddy")
+            regular[muddy > 0] = 0
+            return regular, muddy
+        if self.temporal_mode == "calm":
+            regular = self._calm_one_mask(regular, "regular")
+            muddy = self._calm_one_mask(muddy, "muddy")
+            regular[muddy > 0] = 0
+            return regular, muddy
+
+        alpha = float(np.clip(self.config.temporal_alpha, 0.0, 1.0))
+        if alpha >= 0.999:
+            return regular, muddy
+
+        regular = self._smooth_one_mask(regular, "_temporal_regular", alpha)
+        muddy = self._smooth_one_mask(muddy, "_temporal_muddy", alpha)
+        regular[muddy > 0] = 0
+        return regular, muddy
+
+    def _smooth_one_mask(self, mask: np.ndarray, attr_name: str, alpha: float) -> np.ndarray:
+        current = (mask > 0).astype(np.float32)
+        previous = getattr(self, attr_name)
+        if previous is None or previous.shape != current.shape:
+            setattr(self, attr_name, current)
+            return mask
+
+        score = previous * (1.0 - alpha) + current * alpha
+        setattr(self, attr_name, score)
+        threshold = float(np.clip(self.config.temporal_threshold, 0.01, 0.99))
+        return (score >= threshold).astype(np.uint8) * 255
+
+    def _stabilize_one_mask(self, mask: np.ndarray, layer: str) -> np.ndarray:
+        current = (mask > 0).astype(np.uint8)
+        history_attr = f"_temporal_history_{layer}"
+        active_attr = f"_temporal_active_{layer}"
+        misses_attr = f"_temporal_misses_{layer}"
+        history: deque[np.ndarray] = getattr(self, history_attr)
+        active = getattr(self, active_attr)
+        misses = getattr(self, misses_attr)
+
+        if active is not None and active.shape != current.shape:
+            history.clear()
+            active = None
+            misses = None
+
+        history.append(current)
+        votes_required = max(
+            1,
+            min(
+                int(self.config.temporal_votes),
+                max(1, int(self.config.temporal_window)),
+            ),
+        )
+        if len(history) < votes_required:
+            candidate = np.zeros_like(current, dtype=bool)
+        else:
+            vote_count = np.zeros_like(current, dtype=np.uint16)
+            for item in history:
+                vote_count += item
+            candidate = vote_count >= votes_required
+
+        if active is None or misses is None:
+            active = candidate.copy()
+            misses = np.zeros_like(current, dtype=np.uint8)
+        else:
+            misses[candidate] = 0
+            missing = active & ~candidate
+            if np.any(missing):
+                misses[missing] = np.minimum(
+                    misses[missing].astype(np.uint16) + 1,
+                    255,
+                ).astype(np.uint8)
+            hold_frames = max(0, min(255, int(self.config.temporal_hold_frames)))
+            active = candidate | (missing & (misses <= hold_frames))
+            misses[~active] = 0
+
+        setattr(self, active_attr, active)
+        setattr(self, misses_attr, misses)
+        return active.astype(np.uint8) * 255
+
+    def _calm_one_mask(self, mask: np.ndarray, layer: str) -> np.ndarray:
+        score_attr = f"_calm_score_{layer}"
+        active_attr = f"_calm_active_{layer}"
+        score = getattr(self, score_attr)
+        active = getattr(self, active_attr)
+
+        current = np.where(mask > 0, 255, 0).astype(np.uint8)
+        close_size = max(0, int(self.config.calm_close_kernel))
+        if close_size > 1:
+            current = cv2.morphologyEx(
+                current,
+                cv2.MORPH_CLOSE,
+                odd_ellipse_kernel(close_size),
+            )
+        current_float = (current > 0).astype(np.float32)
+        if score is None or score.shape != current_float.shape:
+            score = np.zeros_like(current_float, dtype=np.float32)
+            active = np.zeros_like(current_float, dtype=bool)
+
+        rise = float(np.clip(self.config.calm_rise_alpha, 0.001, 1.0))
+        fall = float(np.clip(self.config.calm_fall_alpha, 0.001, 1.0))
+        rising = score + (1.0 - score) * rise
+        falling = score * (1.0 - fall)
+        score = np.where(current_float > 0, rising, falling).astype(np.float32)
+
+        on_threshold = float(np.clip(self.config.calm_on_threshold, 0.01, 0.99))
+        off_threshold = float(
+            np.clip(self.config.calm_off_threshold, 0.0, on_threshold - 0.001)
+        )
+        active = (score >= on_threshold) | (active & (score >= off_threshold))
+        soft_floor = float(np.clip(self.config.calm_soft_floor, 0.0, 1.0))
+        denominator = max(0.001, 1.0 - off_threshold)
+        opacity = np.clip((score - off_threshold) / denominator, 0.0, 1.0)
+        opacity = np.where(active, np.maximum(opacity, soft_floor), 0.0)
+
+        setattr(self, score_attr, score)
+        setattr(self, active_attr, active)
+        return np.rint(opacity * 255.0).astype(np.uint8)
 
     def segment(self, frame: np.ndarray) -> np.ndarray:
         return self.segment_layers(frame).combined
@@ -213,28 +425,29 @@ class WaterEdgeSegmenter:
         )
         output = frame.copy()
         if self.config.mask_alpha > 0:
-            overlay = output.copy()
-            overlay[masks.regular > 0] = blend_color(
-                overlay[masks.regular > 0],
-                self.config.water_color,
-                0.55,
-            )
-            overlay[masks.muddy > 0] = blend_color(
-                overlay[masks.muddy > 0],
-                self.config.muddy_color,
-                0.55,
-            )
-            output = cv2.addWeighted(overlay, self.config.mask_alpha, output, 1 - self.config.mask_alpha, 0)
-        if self.edge_mode == "combined":
-            self._draw_layer_edges(
+            output = blend_mask(
                 output,
-                frame.shape[:2],
-                edge_mask,
-                self.config.edge_color or self.config.muddy_color,
+                masks.regular,
+                self.config.water_color,
+                self.config.mask_alpha * 0.55,
             )
-        else:
-            self._draw_layer_edges(output, frame.shape[:2], masks.regular, self.config.water_color)
-            self._draw_layer_edges(output, frame.shape[:2], masks.muddy, self.config.muddy_color)
+            output = blend_mask(
+                output,
+                masks.muddy,
+                self.config.muddy_color,
+                self.config.mask_alpha * 0.55,
+            )
+        if self.config.draw_edges:
+            if self.edge_mode == "combined":
+                self._draw_layer_edges(
+                    output,
+                    frame.shape[:2],
+                    edge_mask,
+                    self.config.edge_color or self.config.muddy_color,
+                )
+            else:
+                self._draw_layer_edges(output, frame.shape[:2], masks.regular, self.config.water_color)
+                self._draw_layer_edges(output, frame.shape[:2], masks.muddy, self.config.muddy_color)
         return output, mask, contours
 
     def _draw_layer_edges(
@@ -543,6 +756,13 @@ def postprocess_mask(
     min_area: int,
     kernel_size: int,
     border_margin: int,
+    open_kernel_size: Optional[int] = None,
+    close_kernel_size: Optional[int] = None,
+    erode_kernel_size: int = 0,
+    dilate_kernel_size: int = 0,
+    fill_holes: bool = False,
+    edge_snap_pixels: int = 0,
+    edge_snap_left_pixels: Optional[int] = None,
     max_component_aspect: float = 0.0,
 ) -> np.ndarray:
     if mask.dtype != np.uint8:
@@ -553,13 +773,48 @@ def postprocess_mask(
         mask[-border_margin:, :] = 0
         mask[:, :border_margin] = 0
         mask[:, -border_margin:] = 0
-    if kernel_size > 1:
-        if kernel_size % 2 == 0:
-            kernel_size += 1
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-    return filter_small_components(mask, min_area, max_component_aspect=max_component_aspect)
+    # Each unspecified operation inherits the legacy kernel independently.
+    # Zero explicitly disables that operation; overriding close must not also
+    # turn off the default opening (and vice versa).
+    opening = kernel_size if open_kernel_size is None else open_kernel_size
+    closing = kernel_size if close_kernel_size is None else close_kernel_size
+    if opening > 1:
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, odd_ellipse_kernel(opening))
+    if closing > 1:
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, odd_ellipse_kernel(closing))
+    if erode_kernel_size > 1:
+        mask = cv2.erode(mask, odd_ellipse_kernel(erode_kernel_size))
+    if dilate_kernel_size > 1:
+        mask = cv2.dilate(mask, odd_ellipse_kernel(dilate_kernel_size))
+    mask = filter_small_components(mask, min_area, max_component_aspect=max_component_aspect)
+    if fill_holes:
+        mask = fill_mask_holes(mask)
+    if edge_snap_pixels > 0 or (edge_snap_left_pixels is not None and edge_snap_left_pixels > 0):
+        mask = snap_mask_to_frame_edges(
+            mask,
+            edge_snap_pixels,
+            left_pixels=edge_snap_left_pixels,
+        )
+    return mask
+
+
+def odd_ellipse_kernel(size: int) -> np.ndarray:
+    size = max(1, int(size))
+    if size % 2 == 0:
+        size += 1
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+
+
+def scale_optional_kernel(value: int, ratio: float) -> Optional[int]:
+    if value < 0:
+        return None
+    return scale_kernel(value, ratio)
+
+
+def scale_kernel(value: int, ratio: float) -> int:
+    if value <= 0:
+        return 0
+    return max(1, int(round(value * ratio)))
 
 
 def resize_for_processing(frame: np.ndarray, scale: float) -> np.ndarray:
@@ -636,7 +891,7 @@ def edge_mask_from_contours(
         isClosed=True,
         color=255,
         thickness=max(1, thickness),
-        lineType=cv2.LINE_AA,
+        lineType=cv2.LINE_8,
     )
     return edge_mask
 
@@ -667,12 +922,52 @@ def prepare_edge_mask(mask: np.ndarray, config: EdgeConfig) -> np.ndarray:
 def fill_mask_holes(mask: np.ndarray) -> np.ndarray:
     if mask.size == 0:
         return mask
-    flood = mask.copy()
+    padded = cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    flood = padded.copy()
     height, width = flood.shape[:2]
     flood_mask = np.zeros((height + 2, width + 2), dtype=np.uint8)
     cv2.floodFill(flood, flood_mask, (0, 0), 255)
     holes = cv2.bitwise_not(flood)
-    return cv2.bitwise_or(mask, holes)
+    filled = cv2.bitwise_or(padded, holes)
+    return filled[1:-1, 1:-1]
+
+
+def snap_mask_to_frame_edges(
+    mask: np.ndarray,
+    pixels: int,
+    left_pixels: Optional[int] = None,
+) -> np.ndarray:
+    base_reach = max(0, int(pixels))
+    left_reach_value = base_reach if left_pixels is None else max(0, int(left_pixels))
+    if mask.size == 0 or max(base_reach, left_reach_value) <= 0:
+        return mask
+    result = mask.copy()
+    source = mask.copy()
+    height, width = result.shape[:2]
+    left_reach = min(left_reach_value, max(0, width - 1))
+    horizontal_reach = min(base_reach, max(0, width - 1))
+    vertical_reach = min(base_reach, max(0, height - 1))
+
+    for y in range(height):
+        left = np.flatnonzero(source[y, : left_reach + 1])
+        if left.size:
+            result[y, : int(left[0]) + 1] = 255
+        right_offset = width - horizontal_reach - 1
+        right = np.flatnonzero(source[y, right_offset:])
+        if right.size:
+            rightmost = right_offset + int(right[-1])
+            result[y, rightmost:] = 255
+
+    for x in range(width):
+        top = np.flatnonzero(source[: vertical_reach + 1, x])
+        if top.size:
+            result[: int(top[0]) + 1, x] = 255
+        bottom_offset = height - vertical_reach - 1
+        bottom = np.flatnonzero(source[bottom_offset:, x])
+        if bottom.size:
+            bottommost = bottom_offset + int(bottom[-1])
+            result[bottommost:, x] = 255
+    return result
 
 
 def keep_largest_components(mask: np.ndarray, count: int, min_area: int) -> np.ndarray:
@@ -728,6 +1023,29 @@ def decode_semantic_segmentation_mask(mask_base64: str, size: tuple[int, int]) -
 def blend_color(pixels: np.ndarray, color: ColorBGR, alpha: float) -> np.ndarray:
     color_arr = np.array(color, dtype=np.float32)
     return (pixels.astype(np.float32) * (1 - alpha) + color_arr * alpha).astype(np.uint8)
+
+
+def blend_mask(
+    frame: np.ndarray,
+    mask: np.ndarray,
+    color: ColorBGR,
+    alpha: float,
+) -> np.ndarray:
+    selected = mask > 0
+    if not np.any(selected) or alpha <= 0:
+        return frame
+    output = frame.copy()
+    color_arr = np.asarray(color, dtype=np.float32)
+    pixel_alpha = (
+        float(np.clip(alpha, 0.0, 1.0))
+        * mask[selected].astype(np.float32)
+        / 255.0
+    )[:, np.newaxis]
+    output[selected] = (
+        output[selected].astype(np.float32) * (1.0 - pixel_alpha)
+        + color_arr * pixel_alpha
+    ).astype(np.uint8)
+    return output
 
 
 def normalize_class_filter(classes: Optional[Iterable[str]]) -> Optional[set[str]]:

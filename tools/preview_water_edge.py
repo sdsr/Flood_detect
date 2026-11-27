@@ -55,10 +55,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Resize the source frame before segmentation, display, and optional output.",
     )
     parser.add_argument("--display-scale", type=float, default=1.0, help="Preview window scale")
+    parser.add_argument(
+        "--realtime",
+        action="store_true",
+        help="Pace interactive file playback to source timestamps instead of running as fast as possible.",
+    )
+    parser.add_argument("--hide-hud", action="store_true", help="Do not draw the top-left status HUD")
     parser.add_argument("--line-color", default=None, help="Deprecated alias for --water-color")
     parser.add_argument("--water-color", default="255,255,0", help="BGR color for regular/reflective water")
     parser.add_argument("--muddy-color", default="0,170,255", help="BGR color for muddy/brown water")
     parser.add_argument("--line-thickness", type=int, default=3)
+    parser.add_argument(
+        "--hide-edges",
+        action="store_true",
+        help="Hide contour lines and show only the translucent water-mask fill.",
+    )
     parser.add_argument("--mask-alpha", type=float, default=0.16)
     parser.add_argument(
         "--edge-mode",
@@ -97,6 +108,52 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fill enclosed holes in the edge mask before drawing contours.",
     )
     parser.add_argument(
+        "--temporal-mode",
+        choices=("none", "ema", "stable", "calm"),
+        default="ema",
+        help=(
+            "Temporal mask mode: none=raw masks, ema=legacy score smoothing, "
+            "stable=rolling vote plus missed-frame hold, calm=slow activation "
+            "and gradual fade used by the latest rendered demos."
+        ),
+    )
+    parser.add_argument(
+        "--temporal-alpha",
+        type=float,
+        default=1.0,
+        help="Current-frame weight for --temporal-mode ema. 1 disables EMA smoothing.",
+    )
+    parser.add_argument(
+        "--temporal-threshold",
+        type=float,
+        default=0.5,
+        help="Threshold applied to the EMA mask score.",
+    )
+    parser.add_argument(
+        "--temporal-window",
+        type=int,
+        default=5,
+        help="Number of recent processed frames used by --temporal-mode stable.",
+    )
+    parser.add_argument(
+        "--temporal-votes",
+        type=int,
+        default=3,
+        help="Frames that must agree before a pixel activates in stable mode.",
+    )
+    parser.add_argument(
+        "--temporal-hold-frames",
+        type=int,
+        default=4,
+        help="Keep an active stable-mode pixel through this many missed processed frames.",
+    )
+    parser.add_argument("--calm-rise-alpha", type=float, default=0.12)
+    parser.add_argument("--calm-fall-alpha", type=float, default=0.04)
+    parser.add_argument("--calm-on-threshold", type=float, default=0.58)
+    parser.add_argument("--calm-off-threshold", type=float, default=0.18)
+    parser.add_argument("--calm-close-kernel", type=int, default=21)
+    parser.add_argument("--calm-soft-floor", type=float, default=0.45)
+    parser.add_argument(
         "--process-scale",
         type=float,
         default=1.0,
@@ -111,6 +168,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="Drop long, thin mask components with a bounding-box aspect ratio above this value; 0 disables.",
     )
     parser.add_argument("--morph-kernel", type=int, default=9)
+    parser.add_argument(
+        "--mask-open-kernel",
+        type=int,
+        default=-1,
+        help="Override mask opening kernel. -1 keeps legacy --morph-kernel open+close behavior; 0 disables opening.",
+    )
+    parser.add_argument(
+        "--mask-close-kernel",
+        type=int,
+        default=-1,
+        help="Override mask closing kernel. -1 keeps legacy --morph-kernel open+close behavior; 0 disables closing.",
+    )
+    parser.add_argument("--mask-erode-kernel", type=int, default=0)
+    parser.add_argument("--mask-dilate-kernel", type=int, default=0)
+    parser.add_argument(
+        "--mask-fill-holes",
+        action="store_true",
+        help="Fill enclosed holes in the translucent water mask itself.",
+    )
+    parser.add_argument(
+        "--mask-edge-snap-pixels",
+        type=int,
+        default=0,
+        help="Extend masks to a frame edge only when they already come within this many pixels.",
+    )
+    parser.add_argument(
+        "--mask-edge-snap-left-pixels",
+        type=int,
+        default=-1,
+        help="Override edge snapping for the left frame edge; -1 inherits --mask-edge-snap-pixels.",
+    )
     parser.add_argument("--border-margin", type=int, default=8)
     parser.add_argument("--sat-max", type=int, default=95)
     parser.add_argument("--value-percentile", type=float, default=58.0)
@@ -202,6 +290,7 @@ def main() -> int:
             water_color=parse_bgr(args.line_color or args.water_color),
             muddy_color=parse_bgr(args.muddy_color),
             line_thickness=args.line_thickness,
+            draw_edges=not args.hide_edges,
             mask_alpha=max(0.0, min(1.0, args.mask_alpha)),
             edge_mode=args.edge_mode,
             edge_color=parse_bgr(args.edge_color) if args.edge_color else None,
@@ -210,11 +299,30 @@ def main() -> int:
             edge_bridge_pixels=max(0, args.edge_bridge_pixels),
             edge_keep_largest=max(0, args.edge_keep_largest),
             edge_fill_holes=args.edge_fill_holes,
+            temporal_mode=args.temporal_mode,
+            temporal_alpha=max(0.0, min(1.0, args.temporal_alpha)),
+            temporal_threshold=max(0.01, min(0.99, args.temporal_threshold)),
+            temporal_window=max(1, args.temporal_window),
+            temporal_votes=max(1, min(args.temporal_votes, args.temporal_window)),
+            temporal_hold_frames=max(0, args.temporal_hold_frames),
+            calm_rise_alpha=max(0.001, min(1.0, args.calm_rise_alpha)),
+            calm_fall_alpha=max(0.001, min(1.0, args.calm_fall_alpha)),
+            calm_on_threshold=max(0.01, min(0.99, args.calm_on_threshold)),
+            calm_off_threshold=max(0.0, min(0.98, args.calm_off_threshold)),
+            calm_close_kernel=max(0, args.calm_close_kernel),
+            calm_soft_floor=max(0.0, min(1.0, args.calm_soft_floor)),
             process_scale=max(0.1, min(1.0, args.process_scale)),
             suppress_roi_border_edges=not args.show_roi_border_edges,
             min_area=args.min_area,
             max_component_aspect=max(0.0, args.max_component_aspect),
             morph_kernel=args.morph_kernel,
+            mask_open_kernel=args.mask_open_kernel,
+            mask_close_kernel=args.mask_close_kernel,
+            mask_erode_kernel=max(0, args.mask_erode_kernel),
+            mask_dilate_kernel=max(0, args.mask_dilate_kernel),
+            mask_fill_holes=args.mask_fill_holes,
+            mask_edge_snap_pixels=max(0, args.mask_edge_snap_pixels),
+            mask_edge_snap_left_pixels=args.mask_edge_snap_left_pixels,
             border_margin=args.border_margin,
             sat_max=args.sat_max,
             value_percentile=args.value_percentile,
@@ -309,10 +417,13 @@ def main() -> int:
     current_ms = max(0.0, args.start_ms)
     paused = bool(args.pause)
     started = time.time()
+    playback_wall_start = time.perf_counter()
+    playback_media_start_ms = current_ms
     try:
         pending_frame, pending_ms = read_seek_frame(cap, args.start_ms)
         while True:
             if seekbar_target_ms is not None:
+                segmenter.reset_temporal()
                 pending_frame, pending_ms = read_seek_frame(cap, seekbar_target_ms)
                 current_ms = pending_ms if pending_ms is not None else seekbar_target_ms
                 seekbar_target_ms = None
@@ -325,6 +436,8 @@ def main() -> int:
                 pending_frame = None
                 pending_ms = None
                 from_pending = True
+                playback_wall_start = time.perf_counter()
+                playback_media_start_ms = current_ms
             else:
                 if paused and not args.no_window:
                     key = cv2.waitKey(30) & 0xFF
@@ -332,9 +445,12 @@ def main() -> int:
                     if action == "quit":
                         break
                     if isinstance(action, float):
+                        segmenter.reset_temporal()
                         pending_frame, pending_ms = read_seek_frame(cap, action)
                     elif action == "toggle_pause":
                         paused = not paused
+                        playback_wall_start = time.perf_counter()
+                        playback_media_start_ms = current_ms
                     continue
                 ok, frame = cap.read()
                 current_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
@@ -360,7 +476,8 @@ def main() -> int:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return 5
             processed += 1
-            draw_hud(output, processed, len(contours), args.backend, current_ms, paused)
+            if not args.hide_hud:
+                draw_hud(output, processed, len(contours), args.backend, current_ms, paused)
             if not args.no_window:
                 seekbar_value = min(seekbar_max, max(0, int((current_ms / 1000.0) * seekbar_scale)))
                 if cv2.getTrackbarPos(seekbar_name, "Water edge demo") != seekbar_value:
@@ -374,13 +491,21 @@ def main() -> int:
             if not args.no_window:
                 shown = resize_for_display(output, args.display_scale)
                 cv2.imshow("Water edge demo", shown)
-                key = cv2.waitKey(1) & 0xFF
+                wait_ms = 1
+                if args.realtime and not paused:
+                    media_elapsed = max(0.0, (current_ms - playback_media_start_ms) / 1000.0)
+                    wall_elapsed = time.perf_counter() - playback_wall_start
+                    wait_ms = max(1, min(1000, int(round((media_elapsed - wall_elapsed) * 1000.0))))
+                key = cv2.waitKey(wait_ms) & 0xFF
                 action = handle_key(key, current_ms, args)
                 if action == "quit":
                     break
                 if action == "toggle_pause":
                     paused = not paused
+                    playback_wall_start = time.perf_counter()
+                    playback_media_start_ms = current_ms
                 elif isinstance(action, float):
+                    segmenter.reset_temporal()
                     pending_frame, pending_ms = read_seek_frame(cap, action)
 
             if args.max_frames and processed >= args.max_frames:
