@@ -1,0 +1,8 @@
+transformers==5.12.1
+tokenizers==0.22.2
+huggingface-hub>=1.21.0,<2.0
+torch
+torchvision
+opencv-python
+numpy
+pillow
