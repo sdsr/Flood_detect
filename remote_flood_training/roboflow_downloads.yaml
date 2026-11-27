@@ -1,0 +1,27 @@
+# Recommended: fork each project into your Roboflow workspace, create a version
+# with Auto-Orient only and NO resize/augmentation, then replace `ref` below.
+# `ref` format: workspace/project/version
+datasets:
+  - name: floodedroads
+    ref: dongin-system/floodedroads-jghz8-m1v4a/1
+    upstream_version: false
+    format: yolov8
+    output: raw/floodedroads
+    source_url: https://universe.roboflow.com/tristan-fivaz-mbijw/floodedroads-jghz8
+    license: CC BY 4.0
+
+  - name: "0111"
+    ref: dongin-system/0111-vfnph-15ebd/1
+    upstream_version: false
+    format: yolov8
+    output: raw/0111
+    source_url: https://universe.roboflow.com/ntu-qkd9w/0111-vfnph
+    license: Public Domain (uploader-provided; verify source provenance)
+
+  - name: real_cctv_flood
+    ref: dongin-system/real_cctv_flood-owrso-v7i7u/1
+    upstream_version: false
+    format: png-mask-semantic
+    output: raw/real_cctv_flood
+    source_url: https://universe.roboflow.com/project-oysso/real_cctv_flood-owrso
+    license: CC BY 4.0

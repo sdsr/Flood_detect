@@ -1,0 +1,81 @@
+output_dir: prepared/flood_water_v1
+target_class: flood_water
+
+# vendor: keep the train/valid/test split exported by Roboflow.
+# hash: deterministically repartition every sample using split_ratios.
+split_mode: vendor
+split_ratios:
+  train: 0.82
+  val: 0.10
+  test: 0.08
+seed: 20260804
+
+# If byte-identical images carry different masks, neither annotation is trusted.
+# Drop the entire conflicting pixel group and record it in duplicates.csv.
+duplicate_conflict_policy: drop_all
+
+# Raster-mask to polygon conversion settings.
+min_component_area_px: 32
+simplify_epsilon_ratio: 0.0015
+
+sources:
+  - name: floodedroads
+    type: yolo_seg
+    path: raw/floodedroads
+    keep_classes: [water]
+    required: true
+    # Set true only after confirming every non-water frame is a genuine dry negative.
+    keep_empty_after_filter: false
+    # Repeated fixed-view scenes cross the vendor splits. Treat this small
+    # external set as replay training data and evaluate on held-out CCTV events.
+    force_split: train
+
+  - name: "0111"
+    type: yolo_seg
+    path: raw/0111
+    keep_classes: [flooding]
+    required: true
+    keep_empty_after_filter: false
+    # Sequential frames are training-only unless a camera/event-level split is built manually.
+    force_split: train
+
+  - name: real_cctv_flood
+    type: semantic_mask
+    path: raw/real_cctv_flood
+    keep_classes: [water]
+    required: true
+    # Keep every frame from one CCTV event in the same split. The source's
+    # vendor split mixes sequential frames from the same event across splits.
+    split_rules:
+      train:
+        - 'E06_(034|035|037|038|039|041|056)_f\d+'
+      val:
+        - 'E06_(036|040)_f\d+'
+      test:
+        - 'E06_(042|043)_f\d+'
+
+  # Optional: copy D:\training_set\training_set here before preparing.
+  - name: uw_bench
+    type: binary_mask
+    path: raw/uw_bench
+    images_dir: JPEGImages
+    masks_dir: SegmentationClass
+    # UW-Bench stores water as dark red in RGB masks; reject every other
+    # unconfigured color instead of treating arbitrary non-black pixels as water.
+    background_color_rgb: [0, 0, 0]
+    foreground_colors_rgb:
+      - [128, 0, 0]
+    required: false
+    force_split: train
+
+  # Optional but recommended to reduce forgetting of our existing CCTV domain.
+  # Copy the existing YOLO dataset folder here; its classes are collapsed only
+  # when their names match this explicit allow-list.
+  - name: our_cctv
+    type: yolo_seg
+    path: raw/our_cctv
+    keep_classes: [flood_water]
+    required: false
+    keep_empty_after_filter: true
+    # The historical train/val split contains related frames, so use it only as replay training data.
+    force_split: train

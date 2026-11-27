@@ -1,0 +1,7 @@
+.venv/
+raw/
+prepared/
+runs/
+models/*.pt
+__pycache__/
+*.pyc
